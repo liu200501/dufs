@@ -1801,7 +1801,7 @@ impl Server {
 
     /// Path components of `path` relative to the served root, used to resolve
     /// auth rules and filesystem aliases of configured names.
-    fn relative_parts<'a>(&self, path: &'a Path) -> Vec<&'a str> {
+    fn relative_parts<'a>(&'a self, path: &'a Path) -> Vec<&'a str> {
         if !self.args.mount.is_empty() {
             // Inside a virtual root a path is addressed as `mount_name/rest`,
             // so auth rules match the names users actually see.
