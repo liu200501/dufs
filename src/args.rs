@@ -30,6 +30,15 @@ pub fn build_cli() -> Command {
                 .help("Specific path to serve [default: .]"),
         )
         .arg(
+            Arg::new("mount")
+                .env("DUFS_MOUNT")
+                .hide_env(true)
+                .long("mount")
+                .action(ArgAction::Append)
+                .value_name("mapping")
+                .help("Mount a path into a virtual root, e.g. docs=/srv/docs or =/srv/file"),
+        )
+        .arg(
             Arg::new("config")
                 .env("DUFS_CONFIG")
 				.hide_env(true)
@@ -276,6 +285,10 @@ pub struct Args {
     pub port: u16,
     #[serde(skip)]
     pub path_is_file: bool,
+    /// Virtual-root mounts: `name=real_path`. When non-empty, the root lists
+    /// exactly these entries and requests cannot reach anything else.
+    #[serde(deserialize_with = "deserialize_mounts")]
+    pub mount: Vec<MountEntry>,
     pub path_prefix: String,
     #[serde(skip)]
     pub uri_prefix: String,
@@ -335,7 +348,24 @@ impl Args {
             args.addrs = BindAddr::parse_addrs(&addrs)?;
         }
 
-        args.path_is_file = args.serve_path.metadata()?.is_file();
+        if let Some(specs) = matches.get_many::<String>("mount") {
+            let specs: Vec<_> = specs.map(|v| v.as_str()).collect();
+            args.mount = MountEntry::parse_mounts(&specs)?;
+            // A virtual root has no single on-disk base, so resolve each mount
+            // path instead and let the root behave as a directory listing.
+            for entry in args.mount.iter_mut() {
+                entry.path = Self::sanitize_path(&entry.path)?;
+            }
+            if !args.mount.is_empty() {
+                // The root itself must name an existing directory for the
+                // request pipeline; it is never listed from disk.
+                let anchor = env::temp_dir().join(format!("dufs-root-{}", std::process::id()));
+                std::fs::create_dir_all(&anchor).ok();
+                args.serve_path = Self::sanitize_path(anchor)?;
+            }
+        }
+
+        args.path_is_file = args.mount.is_empty() && args.serve_path.metadata()?.is_file();
         if let Some(path_prefix) = matches.get_one::<String>("path-prefix") {
             args.path_prefix.clone_from(path_prefix)
         }
@@ -546,6 +576,60 @@ impl Compress {
             Compress::High => CompressionLevel::best(),
         }
     }
+}
+
+/// One entry of a virtual root: the name shown in listings and the path it
+/// maps to. An empty `name` means "use the basename of `path`".
+#[derive(Debug, Clone, PartialEq)]
+pub struct MountEntry {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+impl MountEntry {
+    fn parse(spec: &str) -> Result<Self> {
+        let (name, path) = spec
+            .split_once('=')
+            .with_context(|| format!("Invalid mount `{spec}`, expected name=path"))?;
+        let path = PathBuf::from(path);
+        if !path.exists() {
+            bail!("Mount path `{}` doesn't exist", path.display());
+        }
+        let name = name.trim().trim_matches('/');
+        let name = if name.is_empty() {
+            path.file_name()
+                .and_then(|v| v.to_str())
+                .map(|v| v.to_string())
+                .ok_or_else(|| anyhow::anyhow!("Cannot derive mount name from `{}`", path.display()))?
+        } else {
+            name.to_string()
+        };
+        if name.contains('/') || name.contains('\\') {
+            bail!("Invalid mount name `{name}`, must be a single path segment");
+        }
+        Ok(Self { name, path })
+    }
+
+    pub fn parse_mounts(specs: &[&str]) -> Result<Vec<Self>> {
+        let mut entries = vec![];
+        for spec in specs {
+            let entry = Self::parse(spec)?;
+            if entries.iter().any(|v: &Self| v.name == entry.name) {
+                bail!("Duplicate mount name `{}`", entry.name);
+            }
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+}
+
+fn deserialize_mounts<'de, D>(deserializer: D) -> Result<Vec<MountEntry>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let specs: Vec<String> = Vec::deserialize(deserializer)?;
+    let specs: Vec<&str> = specs.iter().map(|v| v.as_str()).collect();
+    MountEntry::parse_mounts(&specs).map_err(serde::de::Error::custom)
 }
 
 fn deserialize_bind_addrs<'de, D>(deserializer: D) -> Result<Vec<BindAddr>, D::Error>

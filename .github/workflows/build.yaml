@@ -1,0 +1,57 @@
+name: Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+    - main
+    paths:
+    - src/**
+    - Cargo.toml
+    - Cargo.lock
+    - .github/workflows/build.yaml
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - target: x86_64-pc-windows-msvc
+          os: windows-latest
+        - target: aarch64-pc-windows-msvc
+          os: windows-latest
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+    - uses: actions/checkout@v7
+
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: ${{ matrix.target }}
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: ${{ matrix.target }}
+
+    - name: Build
+      run: cargo build --locked --release --target=${{ matrix.target }}
+
+    - name: Package
+      shell: bash
+      env:
+        TARGET: ${{ matrix.target }}
+      run: |
+        set -euxo pipefail
+        mkdir -p dist
+        cp target/$TARGET/release/dufs.exe dist/
+        cd dist
+        7z a dufs-$TARGET.zip dufs.exe
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: dufs-${{ matrix.target }}
+        path: dist/dufs-${{ matrix.target }}.zip
+        if-no-files-found: error

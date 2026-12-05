@@ -1649,11 +1649,19 @@ impl Server {
     }
 
     async fn is_root_contained(&self, path: &Path) -> bool {
-        fs::canonicalize(path)
-            .await
-            .ok()
-            .map(|v| v.starts_with(&self.args.serve_path))
-            .unwrap_or_default()
+        let Ok(canonical) = fs::canonicalize(path).await else {
+            return false;
+        };
+        if !self.args.mount.is_empty() {
+            // Under a virtual root every mounted path is its own containment
+            // boundary; nothing outside them is reachable.
+            return self
+                .args
+                .mount
+                .iter()
+                .any(|v| canonical.starts_with(&v.path) || v.path.starts_with(&canonical));
+        }
+        canonical.starts_with(&self.args.serve_path)
     }
 
     async fn extract_dest(&self, req: &Request, res: &mut Response) -> Option<PathBuf> {
@@ -1742,6 +1750,9 @@ impl Server {
     }
 
     fn join_path(&self, path: &str) -> Option<PathBuf> {
+        if let Some(resolved) = self.join_mount_path(path) {
+            return resolved;
+        }
         if path.is_empty() {
             return Some(self.args.serve_path.clone());
         }
@@ -1753,9 +1764,61 @@ impl Server {
         join_within(&self.args.serve_path, &path)
     }
 
+    /// Resolve `path` inside a virtual root. Returns `None` when virtual roots
+    /// are not configured, so callers fall back to the plain `serve_path`.
+    /// The outer `Some(None)` means the request named nothing mountable.
+    fn join_mount_path(&self, path: &str) -> Option<Option<PathBuf>> {
+        if self.args.mount.is_empty() {
+            return None;
+        }
+        if path.is_empty() {
+            return Some(Some(self.args.serve_path.clone()));
+        }
+        let (name, rest) = match path.split_once('/') {
+            Some((name, rest)) => (name, rest),
+            None => (path, ""),
+        };
+        let Some(entry) = self.args.mount.iter().find(|v| v.name == name) else {
+            // A virtual root only exposes its mounts; an unknown first segment
+            // must not fall through to a plain serve_path join.
+            return Some(None);
+        };
+        if rest.is_empty() {
+            return Some(Some(entry.path.clone()));
+        }
+        // A mounted file cannot have children; refuse rather than walk through
+        // the containing directory.
+        if entry.path.metadata().map(|v| v.is_file()).unwrap_or_default() {
+            return Some(None);
+        }
+        let rest = if cfg!(windows) {
+            rest.replace('/', "\\")
+        } else {
+            rest.to_string()
+        };
+        Some(join_within(&entry.path, &rest))
+    }
+
     /// Path components of `path` relative to the served root, used to resolve
     /// auth rules and filesystem aliases of configured names.
     fn relative_parts<'a>(&self, path: &'a Path) -> Vec<&'a str> {
+        if !self.args.mount.is_empty() {
+            // Inside a virtual root a path is addressed as `mount_name/rest`,
+            // so auth rules match the names users actually see.
+            for entry in self.args.mount.iter() {
+                if let Ok(rest) = path.strip_prefix(&entry.path) {
+                    let mut parts = vec![entry.name.as_str()];
+                    parts.extend(
+                        rest.components().filter_map(|component| match component {
+                            Component::Normal(name) => name.to_str(),
+                            _ => None,
+                        }),
+                    );
+                    return parts;
+                }
+            }
+            return vec![];
+        }
         path.strip_prefix(&self.args.serve_path)
             .unwrap_or(Path::new(""))
             .components()
@@ -1782,6 +1845,26 @@ impl Server {
         user: Option<&str>,
     ) -> Result<Vec<PathItem>> {
         let mut paths: Vec<PathItem> = vec![];
+        // The virtual root has no on-disk counterpart: list exactly the
+        // configured mounts, named as configured.
+        if !self.args.mount.is_empty() && entry_path == self.args.serve_path {
+            for entry in self.args.mount.iter() {
+                if let Ok(Some(mut item)) = self.to_pathitem(&entry.path, &entry.path).await {
+                    item.name = entry.name.clone();
+                    if is_hidden(&self.args.hidden, &entry.name, item.is_dir()) {
+                        continue;
+                    }
+                    if let Some(access) = self
+                        .entry_access(access_paths, &entry.path, &entry.name, &[], user)
+                        .await
+                    {
+                        self.set_item_access(&mut item, access);
+                        paths.push(item);
+                    }
+                }
+            }
+            return Ok(paths);
+        }
         let prefix = self.relative_parts(entry_path);
         if access_paths.perm().indexonly() {
             for name in access_paths.child_names() {
