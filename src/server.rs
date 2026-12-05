@@ -868,13 +868,21 @@ impl Server {
         user: Option<&str>,
         res: &mut Response,
     ) -> Result<()> {
-        let mut pathitem = match self.to_pathitem(path, &self.args.serve_path).await? {
+        let base = if self.args.mount.is_empty() {
+            self.args.serve_path.clone()
+        } else {
+            path.to_path_buf()
+        };
+        let mut pathitem = match self.to_pathitem(path, &base).await? {
             Some(v) => v,
             None => {
                 status_not_found(res);
                 return Ok(());
             }
         };
+        if !self.args.mount.is_empty() {
+            pathitem.name = self.relative_parts(path).join("/");
+        }
         let readwrite = access_paths.perm().readwrite() && self.path_readwrite(path, user).await;
         self.set_item_access(
             &mut pathitem,
@@ -1236,10 +1244,7 @@ impl Server {
     ) -> Result<()> {
         let (file, meta) = tokio::join!(fs::File::open(path), fs::metadata(path),);
         let (file, meta) = (file?, meta?);
-        let href = format!(
-            "/{}",
-            normalize_path(path.strip_prefix(&self.args.serve_path)?)
-        );
+        let href = format!("/{}", self.url_path_of(path));
         let mut buffer: Vec<u8> = vec![];
         file.take(1024).read_to_end(&mut buffer).await?;
         let editable =
@@ -1576,10 +1581,7 @@ impl Server {
             }
             return Ok(());
         }
-        let href = format!(
-            "/{}",
-            normalize_path(path.strip_prefix(&self.args.serve_path)?)
-        );
+        let href = format!("/{}", self.url_path_of(path));
         let readwrite =
             access_paths.perm().readwrite() && self.path_readwrite(path, user.as_deref()).await;
         let data = IndexData {
@@ -1654,12 +1656,14 @@ impl Server {
         };
         if !self.args.mount.is_empty() {
             // Under a virtual root every mounted path is its own containment
-            // boundary; nothing outside them is reachable.
-            return self
-                .args
-                .mount
-                .iter()
-                .any(|v| canonical.starts_with(&v.path) || v.path.starts_with(&canonical));
+            // boundary; nothing outside them is reachable. The root anchor
+            // itself is reachable only so it can render the mount listing.
+            return canonical == self.args.serve_path
+                || self
+                    .args
+                    .mount
+                    .iter()
+                    .any(|v| canonical.starts_with(&v.path) || v.path.starts_with(&canonical));
         }
         canonical.starts_with(&self.args.serve_path)
     }
@@ -1797,6 +1801,14 @@ impl Server {
             rest.to_string()
         };
         Some(join_within(&entry.path, &rest))
+    }
+
+    /// The request path an on-disk path is served under, relative to the root.
+    fn url_path_of<'a>(&'a self, path: &'a Path) -> String {
+        if !self.args.mount.is_empty() {
+            return self.relative_parts(path).join("/");
+        }
+        normalize_path(path.strip_prefix(&self.args.serve_path).unwrap_or(Path::new("")))
     }
 
     /// Path components of `path` relative to the served root, used to resolve
